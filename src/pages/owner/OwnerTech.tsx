@@ -7,7 +7,7 @@ import {
   XCircle,
   MapPin,
   Phone,
-  Mail,
+ 
   Loader2,
   AlertTriangle,
   Wrench,

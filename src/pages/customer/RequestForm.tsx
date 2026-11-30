@@ -14,7 +14,7 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
-  Upload,
+  
   X,
   Car,
 } from 'lucide-react'

@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react'
-import { DollarSign, ClipboardList, Star, TrendingUp } from 'lucide-react'
+import { DollarSign, ClipboardList, Star} from 'lucide-react'
 import { technicianApi } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
 import StatCard from '../../components/shared/StatCard'
 import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
-import Button from '../../components/ui/Button'
 
 export default function TechnicianDashboard() {
   const { user } = useAuth()
