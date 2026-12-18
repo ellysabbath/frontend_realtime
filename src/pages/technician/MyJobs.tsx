@@ -9,15 +9,18 @@ import {
   CheckCircle2,
   AlertTriangle,
   Car,
+  Wifi,
+  WifiOff,
 } from 'lucide-react'
 import { technicianApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
+import { getSocket } from '../../lib/socket'
 import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
 import Modal from '../../components/ui/Modal'
 import LiveLocationModal from '../../components/LiveLocationModal'
-import CallModal from '../../components/CallModal' // <-- ADDED IMPORT
+import CallModal from '../../components/CallModal'
 
 interface ModalState {
   open: boolean
@@ -25,6 +28,8 @@ interface ModalState {
   title: string
   message: string
 }
+
+type LiveState = 'connecting' | 'live' | 'offline'
 
 const statusColor = (s: string): 'yellow' | 'blue' | 'purple' | 'green' | 'red' | 'gray' => {
   if (s === 'pending') return 'yellow'
@@ -41,38 +46,94 @@ export default function MyJobs() {
   const [me, setMe] = useState<any>(null)
   const [jobs, setJobs] = useState<ApiRequest[]>([])
   const [loading, setLoading] = useState(true)
+  const [liveState, setLiveState] = useState<LiveState>('connecting')
   const [mapTarget, setMapTarget] = useState<ApiRequest | null>(null)
-  const [callTarget, setCallTarget] = useState<ApiRequest | null>(null) // <-- ADDED STATE FOR CALLS
-  
+  const [callTarget, setCallTarget] = useState<ApiRequest | null>(null)
+
   const [modal, setModal] = useState<ModalState>({
-    open: false, type: 'success', title: '', message: '',
+    open: false,
+    type: 'success',
+    title: '',
+    message: '',
   })
 
-  const load = async () => {
+  // ── Load technician profile + initial jobs (REST) ─────────────
+  useEffect(() => {
     if (!user) return
     setLoading(true)
-    try {
-      const tech = await technicianApi.me(user.userId).catch(() => null)
-      setMe(tech)
-      if (tech) {
-        const rows = await technicianApi.myJobs(tech.id)
-        setJobs(rows)
-      } else {
-        setJobs([])
-      }
-    } catch (e) {
-      setModal({
-        open: true, type: 'error', title: 'Could not load jobs',
-        message: e instanceof Error ? e.message : 'Unexpected error',
+    technicianApi
+      .me(user.userId)
+      .then((tech) => {
+        setMe(tech)
+        return tech ? technicianApi.myJobs(tech.id) : []
       })
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    load()
+      .then((rows) => setJobs(rows || []))
+      .catch(() =>
+        setModal({
+          open: true,
+          type: 'error',
+          title: 'Could not load jobs',
+          message: 'Please try again.',
+        }),
+      )
+      .finally(() => setLoading(false))
   }, [user?.userId])
+
+  // ── Realtime via Socket.IO ────────────────────────────────────
+  useEffect(() => {
+    if (!user?.userId || !me?.id) return
+
+    const socket = getSocket()
+
+    // Live badge state
+    const onConnect = () => setLiveState('live')
+    const onDisconnect = () => setLiveState('offline')
+    const onConnectError = () => setLiveState('offline')
+
+    if (socket.connected) setLiveState('live')
+    socket.on('connect', onConnect)
+    socket.on('disconnect', onDisconnect)
+    socket.on('connect_error', onConnectError)
+
+    // Watch individual requests this technician has accepted
+    jobs.forEach((j) => socket.emit('req:join', { requestId: j.id }))
+
+    // A customer pays / cancels / updates — the server emits request:updated
+    // to the `req:<rid>` room the technician is in
+    const onUpdated = (r: ApiRequest) => {
+      setJobs((prev) => prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)))
+    }
+
+    const onPaid = (r: ApiRequest) => {
+      setJobs((prev) => prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)))
+    }
+
+    // The technician's own list gets refreshed via technician:requests
+    // when another tech accepts (doesn't affect MyJobs) or when this
+    // tech accepts another request (already added via REST).
+    // But the customer-side pay is broadcast via request:paid — handled above.
+
+    socket.on('request:updated', onUpdated)
+    socket.on('request:paid', onPaid)
+
+    return () => {
+      socket.off('connect', onConnect)
+      socket.off('disconnect', onDisconnect)
+      socket.off('connect_error', onConnectError)
+      socket.off('request:updated', onUpdated)
+      socket.off('request:paid', onPaid)
+      // optionally leave the req rooms on unmount
+      jobs.forEach((j) => socket.emit('req:leave', { requestId: j.id }))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.userId, me?.id])
+
+  // Re-join rooms when jobs list changes (new job accepted while on page)
+  useEffect(() => {
+    if (!user?.userId || !me?.id) return
+    const socket = getSocket()
+    jobs.forEach((j) => socket.emit('req:join', { requestId: j.id }))
+  }, [jobs, user?.userId, me?.id])
 
   const active = jobs.filter((j) => ['taken', 'processing'].includes(j.status))
   const completed = jobs.filter((j) => j.status === 'paid')
@@ -81,10 +142,14 @@ export default function MyJobs() {
     try {
       const { adminApi } = await import('../../lib/api')
       await adminApi.updateRequest(id, { status: 'processing' })
-      load()
+      setJobs((prev) =>
+        prev.map((j) => (j.id === id ? { ...j, status: 'processing' } : j)),
+      )
     } catch (e) {
       setModal({
-        open: true, type: 'error', title: 'Could not start job',
+        open: true,
+        type: 'error',
+        title: 'Could not start job',
         message: e instanceof Error ? e.message : 'Unexpected error',
       })
     }
@@ -94,13 +159,40 @@ export default function MyJobs() {
     try {
       const { adminApi } = await import('../../lib/api')
       await adminApi.updateRequest(id, { status: 'paid' })
-      load()
+      setJobs((prev) =>
+        prev.map((j) => (j.id === id ? { ...j, status: 'paid' } : j)),
+      )
     } catch (e) {
       setModal({
-        open: true, type: 'error', title: 'Could not mark as paid',
+        open: true,
+        type: 'error',
+        title: 'Could not mark as paid',
         message: e instanceof Error ? e.message : 'Unexpected error',
       })
     }
+  }
+
+  const badge = () => {
+    if (liveState === 'live') {
+      return (
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-green-50 text-green-700 ring-1 ring-green-200">
+          <span className="w-2 h-2 rounded-full bg-green-500 pulse-dot" />
+          Live
+        </div>
+      )
+    }
+    if (liveState === 'offline') {
+      return (
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 ring-1 ring-red-200">
+          <WifiOff size={12} /> Reconnecting
+        </div>
+      )
+    }
+    return (
+      <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-500 ring-1 ring-slate-200">
+        <Wifi size={12} /> Connecting
+      </div>
+    )
   }
 
   if (!user) {
@@ -125,11 +217,14 @@ export default function MyJobs() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">My Jobs</h1>
-        <p className="text-slate-500 mt-1">
-          Requests you have accepted. Track location, chat, and manage payment.
-        </p>
+      <div className="flex items-start justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">My Jobs</h1>
+          <p className="text-slate-500 mt-1">
+            Requests you have accepted. Track location, chat, and manage payment — realtime.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">{badge()}</div>
       </div>
 
       <div className="grid grid-cols-3 gap-4">
@@ -160,10 +255,13 @@ export default function MyJobs() {
           {jobs.map((j) => (
             <Card key={j.id} className="p-5" hover>
               <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                
                 {j.vehiclePhoto ? (
                   <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
-                    <img src={j.vehiclePhoto} alt="Vehicle" className="w-full h-full object-cover" />
+                    <img
+                      src={j.vehiclePhoto}
+                      alt="Vehicle"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                 ) : (
                   <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
@@ -193,6 +291,7 @@ export default function MyJobs() {
                     </span>
                   </div>
                 </div>
+
                 <div className="flex flex-col items-end gap-2 shrink-0 lg:ml-4">
                   <p className="text-lg font-bold text-slate-900">
                     {(j.estimatedCost || 0).toLocaleString()} TZS
@@ -201,8 +300,7 @@ export default function MyJobs() {
                     <Button size="sm" variant="outline" onClick={() => setMapTarget(j)}>
                       <MapPin size={14} /> Track Customer
                     </Button>
-                    
-                    {/* CALL BUTTON */}
+
                     <Button size="sm" variant="outline" onClick={() => setCallTarget(j)}>
                       <Phone size={14} /> Call
                     </Button>
@@ -210,11 +308,13 @@ export default function MyJobs() {
                     <Button size="sm" onClick={() => nav(`/chat/${j.id}`)}>
                       <MessageCircle size={14} /> Chat
                     </Button>
+
                     {j.status === 'taken' && (
                       <Button size="sm" variant="primary" onClick={() => startJob(j.id)}>
                         <Car size={14} /> Start Job
                       </Button>
                     )}
+
                     {j.status === 'processing' && (
                       <Button size="sm" variant="primary" onClick={() => markPaid(j.id)}>
                         <CheckCircle2 size={14} /> Mark Paid
@@ -234,7 +334,6 @@ export default function MyJobs() {
         onClose={() => setMapTarget(null)}
       />
 
-      {/* CALL MODAL (Technician calling Customer) */}
       {callTarget && (
         <CallModal
           roomId={callTarget.id}
@@ -253,12 +352,20 @@ export default function MyJobs() {
           <div className="flex items-start gap-3">
             <div
               className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 ${
-                modal.type === 'success' ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'
+                modal.type === 'success'
+                  ? 'bg-green-50 text-green-600'
+                  : 'bg-red-50 text-red-600'
               }`}
             >
-              {modal.type === 'success' ? <CheckCircle2 size={22} /> : <AlertTriangle size={22} />}
+              {modal.type === 'success' ? (
+                <CheckCircle2 size={22} />
+              ) : (
+                <AlertTriangle size={22} />
+              )}
             </div>
-            <p className="text-sm text-slate-700 leading-relaxed pt-1">{modal.message}</p>
+            <p className="text-sm text-slate-700 leading-relaxed pt-1">
+              {modal.message}
+            </p>
           </div>
           <div className="flex justify-end">
             <Button

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   MapPin,
@@ -18,15 +18,14 @@ import {
 } from 'lucide-react'
 import { customerApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
+import { getSocket } from '../../lib/socket'
 import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
 import Modal from '../../components/ui/Modal'
 import CustomerLocationTracker from '../../components/CustomerLocationTracker'
 import LiveLocationModal from '../../components/LiveLocationModal'
-import CallModal from '../../components/CallModal' // <-- ADDED IMPORT
-
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api'
+import CallModal from '../../components/CallModal'
 
 const statusColor = (s: string) => {
   const map: Record<string, 'yellow' | 'blue' | 'purple' | 'green' | 'red' | 'gray'> = {
@@ -46,7 +45,7 @@ interface ModalState {
   message: string
 }
 
-type LiveState = 'connecting' | 'live' | 'polling'
+type LiveState = 'connecting' | 'live' | 'offline'
 
 export default function MyRequests() {
   const nav = useNavigate()
@@ -54,11 +53,11 @@ export default function MyRequests() {
   const [requests, setRequests] = useState<ApiRequest[]>([])
   const [loading, setLoading] = useState(true)
   const [liveState, setLiveState] = useState<LiveState>('connecting')
-  
+
   const [selected, setSelected] = useState<ApiRequest | null>(null)
   const [trackingRequest, setTrackingRequest] = useState<ApiRequest | null>(null)
-  const [callTarget, setCallTarget] = useState<ApiRequest | null>(null) // <-- ADDED STATE FOR CALLS
-  
+  const [callTarget, setCallTarget] = useState<ApiRequest | null>(null)
+
   const [cancelling, setCancelling] = useState<string | null>(null)
   const [modal, setModal] = useState<ModalState>({
     open: false,
@@ -67,10 +66,7 @@ export default function MyRequests() {
     message: '',
   })
 
-  const sourceRef = useRef<EventSource | null>(null)
-  const pollTimerRef = useRef<number | null>(null)
-
-  // ── 1. Initial load ──
+  // ── 1. Initial REST load ──────────────────────────────────────
   useEffect(() => {
     if (!user) {
       setLoading(false)
@@ -91,71 +87,61 @@ export default function MyRequests() {
     }
   }, [user?.userId])
 
-  // ── 2. Live stream + polling fallback ──
+  // ── 2. Realtime via Socket.IO (replaces EventSource + polling) ─
   useEffect(() => {
-    if (!user) return
+    if (!user?.userId) return
 
-    const url = `${API_BASE}/customer/stream/?customerId=${encodeURIComponent(user.userId)}`
-    let opened = false
-    let dead = false
+    const socket = getSocket()
+    const cid = user.userId
 
-    const es = new EventSource(url)
-    sourceRef.current = es
+    // Join this customer's room
+    socket.emit('customer:watch', { customerId: cid })
 
-    const openTimeout = window.setTimeout(() => {
-      if (!opened && !dead) {
-        setLiveState('polling')
-        startPolling()
-      }
-    }, 5000)
+    // Live state driven by socket connection
+    const onConnect = () => setLiveState('live')
+    const onDisconnect = () => setLiveState('offline')
+    const onConnectError = () => setLiveState('offline')
 
-    es.addEventListener('open', () => {
-      opened = true
-      window.clearTimeout(openTimeout)
-      setLiveState('live')
-      stopPolling()
-    })
+    if (socket.connected) setLiveState('live')
+    socket.on('connect', onConnect)
+    socket.on('disconnect', onDisconnect)
+    socket.on('connect_error', onConnectError)
 
-    es.addEventListener('requests', (e: MessageEvent) => {
-      try {
-        const data = JSON.parse(e.data) as { requests: ApiRequest[] }
-        setRequests(data.requests || [])
-        setLoading(false)
-      } catch (err) {
-        console.error('[MyRequests] parse error:', err)
-      }
-    })
-
-    es.onerror = () => {
-      if (dead) return
-      if (liveState !== 'polling') setLiveState('connecting')
+    // Server pushes the full list on join + whenever it changes
+    const onList = (payload: { requests: ApiRequest[] }) => {
+      setRequests(payload.requests || [])
+      setLoading(false)
     }
 
-    function startPolling() {
-      if (pollTimerRef.current !== null) return
-      const tick = () => {
-        customerApi
-          .listRequests(user!.userId)
-          .then(setRequests)
-          .catch(() => {})
-      }
-      tick()
-      pollTimerRef.current = window.setInterval(tick, 5000)
+    // Single-request updates (taken / paid / updated / new)
+    const onUpdated = (r: ApiRequest) => {
+      setRequests((prev) =>
+        prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)),
+      )
     }
 
-    function stopPolling() {
-      if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current)
-        pollTimerRef.current = null
-      }
+    const onNew = (r: ApiRequest) => {
+      setRequests((prev) => {
+        if (prev.some((x) => x.id === r.id)) return prev
+        return [r, ...prev]
+      })
     }
+
+    socket.on('customer:requests', onList)
+    socket.on('request:updated', onUpdated)
+    socket.on('request:taken', onUpdated)
+    socket.on('request:paid', onUpdated)
+    socket.on('requests:new', onNew)
 
     return () => {
-      dead = true
-      window.clearTimeout(openTimeout)
-      es.close()
-      sourceRef.current = null
-      stopPolling()
+      socket.off('connect', onConnect)
+      socket.off('disconnect', onDisconnect)
+      socket.off('connect_error', onConnectError)
+      socket.off('customer:requests', onList)
+      socket.off('request:updated', onUpdated)
+      socket.off('request:taken', onUpdated)
+      socket.off('request:paid', onUpdated)
+      socket.off('requests:new', onNew)
     }
   }, [user?.userId])
 
@@ -200,17 +186,17 @@ export default function MyRequests() {
         </div>
       )
     }
-    if (liveState === 'polling') {
+    if (liveState === 'offline') {
       return (
-        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-yellow-50 text-yellow-700 ring-1 ring-yellow-200">
-          <Wifi size={12} />
-          Polling
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-50 text-red-700 ring-1 ring-red-200">
+          <WifiOff size={12} />
+          Reconnecting
         </div>
       )
     }
     return (
       <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-500 ring-1 ring-slate-200">
-        <WifiOff size={12} />
+        <Wifi size={12} />
         Connecting
       </div>
     )
@@ -222,7 +208,7 @@ export default function MyRequests() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">My Requests</h1>
           <p className="text-slate-500 mt-1">
-            Track and manage all your vehicle service requests.
+            Track and manage all your vehicle service requests in realtime.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -265,15 +251,20 @@ export default function MyRequests() {
 
               <Card className="p-5" hover>
                 <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                  
                   {r.vehiclePhoto ? (
                     <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
-                      <img src={r.vehiclePhoto} alt="Vehicle" className="w-full h-full object-cover" />
+                      <img
+                        src={r.vehiclePhoto}
+                        alt="Vehicle"
+                        className="w-full h-full object-cover"
+                      />
                     </div>
                   ) : (
                     <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
                       <Car size={24} className="mb-1" />
-                      <span className="text-[10px] uppercase font-semibold">No Photo</span>
+                      <span className="text-[10px] uppercase font-semibold">
+                        No Photo
+                      </span>
                     </div>
                   )}
 
@@ -309,40 +300,71 @@ export default function MyRequests() {
                     <div className="flex gap-2 flex-wrap justify-end">
                       {r.technicianName && (
                         <>
-                          <Button size="sm" variant="outline" onClick={() => setSelected(r)}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setSelected(r)}
+                          >
                             <Eye size={14} /> View Tech
                           </Button>
-                          <Button size="sm" variant="outline" className="text-brand-600 border-brand-200 bg-brand-50 hover:bg-brand-100" onClick={() => setTrackingRequest(r)}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="text-brand-600 border-brand-200 bg-brand-50 hover:bg-brand-100"
+                            onClick={() => setTrackingRequest(r)}
+                          >
                             <Navigation size={14} /> Track Live
                           </Button>
-                          
-                          {/* CALL BUTTON */}
-                          <Button size="sm" variant="outline" onClick={() => setCallTarget(r)}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setCallTarget(r)}
+                          >
                             <Phone size={14} /> Call
                           </Button>
-
-                          <Button size="sm" className="bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center gap-1.5" onClick={() => nav(`/chat/${r.id}`)}>
+                          <Button
+                            size="sm"
+                            className="bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center gap-1.5"
+                            onClick={() => nav(`/chat/${r.id}`)}
+                          >
                             <MessageCircle size={14} /> Chat
                           </Button>
                         </>
                       )}
 
                       {r.status === 'taken' && (
-                        <Button size="sm" onClick={() => nav(`/customer/payment/${r.id}`)}>
+                        <Button
+                          size="sm"
+                          onClick={() => nav(`/customer/payment/${r.id}`)}
+                        >
                           <CreditCard size={14} /> Pay Now
                         </Button>
                       )}
 
                       {r.status === 'cancelled' ? (
-                        <Button size="sm" variant="outline" onClick={() => nav('/customer/request/new')}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => nav('/customer/request/new')}
+                        >
                           <RotateCcw size={14} /> Re-order
                         </Button>
                       ) : r.status !== 'paid' ? (
-                        <Button size="sm" variant="danger" onClick={() => cancel(r.id)} disabled={cancelling === r.id}>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={() => cancel(r.id)}
+                          disabled={cancelling === r.id}
+                        >
                           {cancelling === r.id ? (
-                            <><Loader2 size={14} className="animate-spin" /> Cancelling</>
+                            <>
+                              <Loader2 size={14} className="animate-spin" />{' '}
+                              Cancelling
+                            </>
                           ) : (
-                            <><XCircle size={14} /> Cancel</>
+                            <>
+                              <XCircle size={14} /> Cancel
+                            </>
                           )}
                         </Button>
                       ) : null}
@@ -356,7 +378,11 @@ export default function MyRequests() {
       )}
 
       {/* Technician Details Modal */}
-      <Modal open={!!selected} onClose={() => setSelected(null)} title="Technician Details">
+      <Modal
+        open={!!selected}
+        onClose={() => setSelected(null)}
+        title="Technician Details"
+      >
         {selected && (
           <div className="space-y-4">
             <div className="flex items-center gap-4">
@@ -364,21 +390,34 @@ export default function MyRequests() {
                 {selected.technicianName?.charAt(0) || '?'}
               </div>
               <div>
-                <p className="font-bold text-slate-900">{selected.technicianName || '—'}</p>
+                <p className="font-bold text-slate-900">
+                  {selected.technicianName || '—'}
+                </p>
                 <p className="text-sm text-slate-500">Verified Technician</p>
               </div>
             </div>
             <div className="space-y-2">
               <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-50">
                 <Phone size={16} className="text-slate-400" />
-                <span className="text-sm text-slate-700">{selected.technicianPhone || '—'}</span>
+                <span className="text-sm text-slate-700">
+                  {selected.technicianPhone || '—'}
+                </span>
               </div>
               <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-50">
                 <MapPin size={16} className="text-slate-400" />
-                <span className="text-sm text-slate-700">{selected.technicianLocation || '—'}</span>
+                <span className="text-sm text-slate-700">
+                  {selected.technicianLocation || '—'}
+                </span>
               </div>
             </div>
-            <Button className="w-full bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center justify-center gap-2" onClick={() => { const rid = selected.id; setSelected(null); nav(`/chat/${rid}`) }}>
+            <Button
+              className="w-full bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center justify-center gap-2"
+              onClick={() => {
+                const rid = selected.id
+                setSelected(null)
+                nav(`/chat/${rid}`)
+              }}
+            >
               <MessageCircle size={16} /> Chat with technician
             </Button>
           </div>
@@ -386,9 +425,13 @@ export default function MyRequests() {
       </Modal>
 
       {/* Live Tracking Modal */}
-      <LiveLocationModal requestId={trackingRequest?.id || null} customerName={trackingRequest?.technicianName || 'Technician'} onClose={() => setTrackingRequest(null)} />
+      <LiveLocationModal
+        requestId={trackingRequest?.id || null}
+        customerName={trackingRequest?.technicianName || 'Technician'}
+        onClose={() => setTrackingRequest(null)}
+      />
 
-      {/* CALL MODAL (Customer calling Technician) */}
+      {/* Call Modal (Customer calling Technician) */}
       {callTarget && (
         <CallModal
           roomId={callTarget.id}
@@ -399,16 +442,35 @@ export default function MyRequests() {
       )}
 
       {/* Feedback Modal */}
-      <Modal open={modal.open} onClose={() => setModal({ ...modal, open: false })} title={modal.title}>
+      <Modal
+        open={modal.open}
+        onClose={() => setModal({ ...modal, open: false })}
+        title={modal.title}
+      >
         <div className="space-y-5">
           <div className="flex items-start gap-3">
-            <div className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 ${modal.type === 'success' ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'}`}>
-              {modal.type === 'success' ? <CheckCircle2 size={22} /> : <AlertTriangle size={22} />}
+            <div
+              className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 ${
+                modal.type === 'success'
+                  ? 'bg-green-50 text-green-600'
+                  : 'bg-red-50 text-red-600'
+              }`}
+            >
+              {modal.type === 'success' ? (
+                <CheckCircle2 size={22} />
+              ) : (
+                <AlertTriangle size={22} />
+              )}
             </div>
-            <p className="text-sm text-slate-700 leading-relaxed pt-1">{modal.message}</p>
+            <p className="text-sm text-slate-700 leading-relaxed pt-1">
+              {modal.message}
+            </p>
           </div>
           <div className="flex justify-end">
-            <Button variant={modal.type === 'success' ? 'primary' : 'outline'} onClick={() => setModal({ ...modal, open: false })}>
+            <Button
+              variant={modal.type === 'success' ? 'primary' : 'outline'}
+              onClick={() => setModal({ ...modal, open: false })}
+            >
               Got it
             </Button>
           </div>

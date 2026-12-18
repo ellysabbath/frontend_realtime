@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { ref, onValue, set, remove } from 'firebase/database'
-import { database } from '../firebase'
 import { chatApi } from '../lib/api'
 import { useAuth } from '../context/AuthContext'
+import { getSocket } from '../lib/socket'
 import {
   ArrowLeft,
   Send,
@@ -23,12 +22,6 @@ interface Message {
   read?: boolean
 }
 
-interface TypingState {
-  user: string
-  name?: string
-  timestamp: number
-}
-
 // ── Timing constants ─────────────────────────────────────────────
 const TYPING_TIMEOUT_MS = 2500   // local "stop typing" after last keystroke
 const TYPING_DISPLAY_MS = 3500   // listener tolerance (must be > TIMEOUT)
@@ -44,17 +37,14 @@ export default function ChatPage() {
   const nav = useNavigate()
   const { user } = useAuth()
 
-  // ── Stable identity (never undefined) ─────────────────────────
-  // AuthContext may expose the id under different keys.
+  // ── Stable identity ───────────────────────────────────────────
   const myId = useMemo<string | null>(() => {
     if (!user) return null
     const u = user as any
     return u.userId ?? u.id ?? u.uid ?? u._id ?? null
   }, [user])
 
-  const myName =
-    (user as any)?.fullName ?? (user as any)?.name ?? 'You'
-
+  const myName = (user as any)?.fullName ?? (user as any)?.name ?? 'You'
   const myRole: 'customer' | 'technician' =
     (user as any)?.role === 'technician' ? 'technician' : 'customer'
 
@@ -67,18 +57,28 @@ export default function ChatPage() {
 
   // ── Refs ──────────────────────────────────────────────────────
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const isTypingRef = useRef(false)
-  const lastWriteRef = useRef(0)
+  const lastTypingSentRef = useRef(0)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const typingMapRef = useRef<Map<string, { name: string; ts: number }>>(new Map())
 
   // ══════════════════════════════════════════════════════════════
-  // 1. Messages — load history from Django + listen to Firebase
+  // 1. Load history + subscribe to realtime chat
   // ══════════════════════════════════════════════════════════════
   useEffect(() => {
-    if (!requestId) return
+    if (!requestId || !myId) return
 
-    // (a) Load historical messages from Django once
+    const socket = getSocket()
+
+    // Join the chat room
+    socket.emit('chat:join', {
+      requestId,
+      userId: myId,
+      name: myName,
+      role: myRole,
+    })
+
+    // Load history from REST
     chatApi
       .messages(requestId)
       .then((list: any[]) => {
@@ -88,94 +88,107 @@ export default function ChatPage() {
         setMessages(sorted)
       })
       .catch(() => {
-        /* Firebase will still deliver realtime messages */
+        /* Socket will still deliver realtime messages */
       })
 
-    // (b) Real-time listener on Firebase (only items with `.text`)
-    const messagesRef = ref(database, `chats/${requestId}`)
-    const unsub = onValue(messagesRef, (snap) => {
-      const data = snap.val()
-      if (!data || typeof data !== 'object') {
-        setMessages([])
-        return
-      }
-      const list: Message[] = Object.entries(data)
-        .filter(([key, val]: [string, any]) => key !== 'typing' && val && val.text)
-        .map(([id, val]: [string, any]) => ({ id, ...val }))
-        .sort((a, b) => (a.sentAt || 0) - (b.sentAt || 0))
-      setMessages(list)
+    // ── Realtime: new message ─────────────────────────────────
+    const onMessage = (m: Message) => {
+      setMessages((prev) => {
+        // avoid duplicates
+        if (prev.some((x) => x.id === m.id)) return prev
+        return [...prev, m].sort((a, b) => (a.sentAt || 0) - (b.sentAt || 0))
+      })
 
-      // Auto-mark unread from the partner as read
-      if (
-        myId &&
-        list.some((m) => m.senderId !== myId && !m.read)
-      ) {
+      // Mark as read if it came from the partner
+      if (m.senderId !== myId && !m.read) {
         chatApi.markRead(requestId, myRole).catch(() => {})
+        socket.emit('chat:read', { requestId, role: myRole })
       }
-    })
+    }
 
-    return () => unsub()
-  }, [requestId, myId, myRole])
+    // ── Realtime: read receipts ───────────────────────────────
+    const onRead = ({ role }: { role: 'customer' | 'technician' }) => {
+      if (role === myRole) return // that's my own read action
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.senderId === myId ? { ...m, read: true } : m,
+        ),
+      )
+    }
 
-  // ══════════════════════════════════════════════════════════════
-  // 2. Typing — listen to Firebase
-  // ══════════════════════════════════════════════════════════════
-  useEffect(() => {
-    if (!requestId || !myId) return
-
-    const typingRef = ref(database, `chats/${requestId}/typing`)
-    const unsub = onValue(typingRef, (snap) => {
-      const data = snap.val() as Record<string, TypingState> | null
-      if (!data || typeof data !== 'object') {
-        setTypingUsers([])
-        return
-      }
+    // ── Realtime: typing indicators ───────────────────────────
+    const recomputeTyping = () => {
       const now = Date.now()
-      const active = Object.values(data)
-        .filter(
-          (t): t is TypingState =>
-            !!t && typeof t.timestamp === 'number' && t.user !== myId,
-        )
-        .filter((t) => now - t.timestamp < TYPING_DISPLAY_MS)
-        .map((t) => t.name || t.user)
-
-      log('typing active', active)
+      const active: string[] = []
+      for (const [uid, info] of typingMapRef.current) {
+        if (now - info.ts > TYPING_DISPLAY_MS) {
+          typingMapRef.current.delete(uid)
+        } else if (uid !== myId) {
+          active.push(info.name)
+        }
+      }
       setTypingUsers(active)
-    })
+    }
 
-    return () => unsub()
-  }, [requestId, myId])
+    const onTyping = ({ user: uid, name }: { user: string; name?: string }) => {
+      if (!uid || uid === myId) return
+      typingMapRef.current.set(uid, { name: name || uid, ts: Date.now() })
+      recomputeTyping()
+    }
+
+    const onTypingStop = ({ user: uid }: { user: string }) => {
+      if (!uid) return
+      typingMapRef.current.delete(uid)
+      recomputeTyping()
+    }
+
+    // ── Realtime: presence ────────────────────────────────────
+    const onPresence = (p: { userId: string; name?: string; online: boolean }) => {
+      log('presence', p)
+    }
+
+    socket.on('chat:message', onMessage)
+    socket.on('chat:read', onRead)
+    socket.on('chat:typing', onTyping)
+    socket.on('chat:typing:stop', onTypingStop)
+    socket.on('chat:presence', onPresence)
+
+    // Periodically expire stale typing indicators
+    const cleanup = setInterval(recomputeTyping, 1000)
+
+    return () => {
+      socket.off('chat:message', onMessage)
+      socket.off('chat:read', onRead)
+      socket.off('chat:typing', onTyping)
+      socket.off('chat:typing:stop', onTypingStop)
+      socket.off('chat:presence', onPresence)
+      clearInterval(cleanup)
+      // Stop typing when leaving
+      if (isTypingRef.current) {
+        socket.emit('chat:typing:stop', { requestId, userId: myId })
+        isTypingRef.current = false
+      }
+    }
+  }, [requestId, myId, myName, myRole])
 
   // ══════════════════════════════════════════════════════════════
-  // 3. Typing — write to Firebase
+  // 2. Typing — send via Socket.IO
   // ══════════════════════════════════════════════════════════════
-  const typingRef = useMemo(
-    () =>
-      requestId && myId
-        ? ref(database, `chats/${requestId}/typing/${myId}`)
-        : null,
-    [requestId, myId],
-  )
-
-  const writeTypingTrue = () => {
-    if (!typingRef) return
+  const sendTypingStart = () => {
+    if (!requestId || !myId) return
     const now = Date.now()
-    // Throttle the heartbeat (but always write the first one)
-    if (now - lastWriteRef.current < TYPING_REFRESH_MS) return
-    lastWriteRef.current = now
-    set(typingRef, {
-      user: myId,
-      name: myName,
-      timestamp: now,
-    }).catch((e) => log('typing write failed', e))
-    log('typing write true')
+    // throttle — don't spam the server
+    if (now - lastTypingSentRef.current < TYPING_REFRESH_MS) return
+    lastTypingSentRef.current = now
+    const socket = getSocket()
+    socket.emit('chat:typing', { requestId, userId: myId, name: myName })
   }
 
-  const writeTypingFalse = () => {
-    if (!typingRef) return
-    lastWriteRef.current = 0
-    remove(typingRef).catch(() => {})
-    log('typing write false')
+  const sendTypingStop = () => {
+    if (!requestId || !myId) return
+    lastTypingSentRef.current = 0
+    const socket = getSocket()
+    socket.emit('chat:typing:stop', { requestId, userId: myId })
   }
 
   const stopTyping = () => {
@@ -183,35 +196,21 @@ export default function ChatPage() {
       clearTimeout(typingTimeoutRef.current)
       typingTimeoutRef.current = null
     }
-    if (heartbeatRef.current) {
-      clearInterval(heartbeatRef.current)
-      heartbeatRef.current = null
-    }
     if (isTypingRef.current) {
       isTypingRef.current = false
-      writeTypingFalse()
+      sendTypingStop()
     }
   }
 
   const handleInputChange = (value: string) => {
     setInput(value)
 
-    const hasText = value.trim().length > 0
-
-    if (hasText) {
-      // First keystroke: write immediately + start heartbeat
+    if (value.trim().length > 0) {
       if (!isTypingRef.current) {
         isTypingRef.current = true
-        lastWriteRef.current = 0 // force immediate write
-        writeTypingTrue()
-
-        // Keep the timestamp fresh while user is actively typing
-        heartbeatRef.current = setInterval(() => {
-          if (isTypingRef.current) writeTypingTrue()
-        }, TYPING_REFRESH_MS)
+        lastTypingSentRef.current = 0
+        sendTypingStart()
       }
-
-      // Reset the "stop typing" timer
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
       typingTimeoutRef.current = setTimeout(() => stopTyping(), TYPING_TIMEOUT_MS)
     } else {
@@ -219,25 +218,30 @@ export default function ChatPage() {
     }
   }
 
-  // Cleanup on unmount / request change
+  // Cleanup timers on unmount
   useEffect(() => {
     return () => {
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
-      if (heartbeatRef.current) clearInterval(heartbeatRef.current)
-      if (typingRef) remove(typingRef).catch(() => {})
+      if (isTypingRef.current) {
+        const socket = getSocket()
+        if (requestId && myId) {
+          socket.emit('chat:typing:stop', { requestId, userId: myId })
+        }
+        isTypingRef.current = false
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [typingRef])
+  }, [requestId, myId])
 
   // ══════════════════════════════════════════════════════════════
-  // 4. Auto-scroll
+  // 3. Auto-scroll on new messages / typing
   // ══════════════════════════════════════════════════════════════
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, typingUsers.length])
 
   // ══════════════════════════════════════════════════════════════
-  // 5. Send message via Django
+  // 4. Send message via Socket.IO
   // ══════════════════════════════════════════════════════════════
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -247,14 +251,18 @@ export default function ChatPage() {
     setError(null)
     stopTyping()
 
-    try {
-      await chatApi.send({ requestId, text: input.trim() })
-      setInput('')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send message')
-    } finally {
-      setSending(false)
-    }
+    const socket = getSocket()
+    socket.emit('chat:message', {
+      requestId,
+      senderId: myId,
+      senderName: myName,
+      senderRole: myRole,
+      text: input.trim(),
+    })
+
+    // Optimistic clear; server will echo via `chat:message` → onMessage
+    setInput('')
+    setSending(false)
   }
 
   // ── Group messages by date ────────────────────────────────────
@@ -274,7 +282,7 @@ export default function ChatPage() {
     messages.find((m) => m.senderId !== myId)?.senderName || 'Conversation'
 
   // ══════════════════════════════════════════════════════════════
-  // Render
+  // Render — identical to the original
   // ══════════════════════════════════════════════════════════════
   return (
     <div className="max-w-3xl mx-auto">

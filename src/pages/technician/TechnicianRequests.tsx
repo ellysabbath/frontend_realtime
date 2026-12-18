@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { technicianApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
+import { getSocket } from '../../lib/socket'
 import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
@@ -50,7 +51,7 @@ export default function TechnicianRequests() {
   const [locationError, setLocationError] = useState<string | null>(null)
   const [locating, setLocating] = useState(true)
 
-  // Fetch technician profile
+  // ── Technician profile ────────────────────────────────────────
   useEffect(() => {
     if (!user) {
       setMeState('not_registered')
@@ -69,7 +70,7 @@ export default function TechnicianRequests() {
       })
   }, [user?.userId])
 
-  // Location on mount
+  // ── Location on mount ────────────────────────────────────────
   useEffect(() => {
     if (!('geolocation' in navigator)) {
       setLocationError('Location not supported by this browser.')
@@ -96,39 +97,58 @@ export default function TechnicianRequests() {
     )
   }, [])
 
-  // Instant fetching with fast polling (every 3 seconds)
+  // ── Realtime available requests (Socket.IO — replaces polling) ─
   useEffect(() => {
-    if (!user) {
+    if (!user?.userId) {
       setLoading(false)
       return
     }
 
-    let cancelled = false
+    const socket = getSocket()
 
-    const fetchRequests = async () => {
-      try {
-        const data = await technicianApi.availableRequests()
-        if (!cancelled) {
-          setRows(data)
-          setLoading(false)
-        }
-      } catch (err) {
-        console.error('[TechnicianRequests] fetch failed:', err)
-      }
+    // 1) Subscribe to the technicians room
+    socket.emit('technician:watch')
+
+    // 2) The server sends an immediate snapshot on join
+    const onList = (payload: { requests: ApiRequest[] }) => {
+      setRows(payload.requests || [])
+      setLoading(false)
     }
 
-    // Fetch immediately
-    fetchRequests()
+    // 3) When a new request is created (customer side), the server
+    //    also emits technician:requests again — but listen for
+    //    `requests:new` too in case we want to react (e.g. toast).
+    const onNew = (r: ApiRequest) => {
+      setRows((prev) => {
+        if (prev.some((x) => x.id === r.id)) return prev
+        return [r, ...prev]
+      })
+    }
 
-    // Poll every 3 seconds for instant updates
-    const intervalId = setInterval(fetchRequests, 3000)
+    // 4) When a request is accepted by another technician,
+    //    server emits technician:requests — handled by onList.
+    //    Also listen for `request:taken` if we're watching a specific rid.
+    socket.on('technician:requests', onList)
+    socket.on('requests:new', onNew)
+
+    // 5) Fallback REST fetch in case the socket connects slowly
+    technicianApi
+      .availableRequests()
+      .then((data) => {
+        setRows((prev) => (prev.length ? prev : data))
+        setLoading(false)
+      })
+      .catch(() => {
+        setLoading(false)
+      })
 
     return () => {
-      cancelled = true
-      clearInterval(intervalId)
+      socket.off('technician:requests', onList)
+      socket.off('requests:new', onNew)
     }
   }, [user?.userId])
 
+  // ── Retry location ────────────────────────────────────────────
   const retryLocation = () => {
     if (!('geolocation' in navigator)) return
     setLocating(true)
@@ -150,29 +170,56 @@ export default function TechnicianRequests() {
     )
   }
 
+  // ── Accept a request ──────────────────────────────────────────
   const accept = async (id: string) => {
     if (!user) {
-      setModal({ open: true, type: 'error', title: 'Not signed in', message: 'Please sign in again.' })
+      setModal({
+        open: true,
+        type: 'error',
+        title: 'Not signed in',
+        message: 'Please sign in again.',
+      })
       return
     }
     if (meState !== 'registered' || !me) {
-      setModal({ open: true, type: 'error', title: 'Not registered', message: 'Submit the technician form first.' })
+      setModal({
+        open: true,
+        type: 'error',
+        title: 'Not registered',
+        message: 'Submit the technician form first.',
+      })
       return
     }
     if (!coords) {
-      setModal({ open: true, type: 'error', title: 'Location not available', message: 'Enable location so the customer can track you.' })
+      setModal({
+        open: true,
+        type: 'error',
+        title: 'Location not available',
+        message: 'Enable location so the customer can track you.',
+      })
       return
     }
 
     setAccepting(id)
     try {
-      await technicianApi.acceptRequest(id, me.id, me.fullName, me.phone || '', coords.lat, coords.lng)
+      await technicianApi.acceptRequest(
+        id,
+        me.id,
+        me.fullName,
+        me.phone || '',
+        coords.lat,
+        coords.lng,
+      )
+      // Optimistically remove the accepted request from the list.
+      // The server will also emit `technician:requests` which
+      // replaces the list authoritatively.
       setRows((prev) => prev.filter((r) => r.id !== id))
       setModal({
         open: true,
         type: 'success',
         title: 'Job accepted',
-        message: 'The request has been assigned to you. Your location and contact have been shared with the customer.',
+        message:
+          'The request has been assigned to you. Your location and contact have been shared with the customer.',
       })
     } catch (e: unknown) {
       setModal({
@@ -188,7 +235,8 @@ export default function TechnicianRequests() {
 
   const stats = useMemo(() => {
     const total = rows.length
-    const avgDistance = total > 0 ? rows.reduce((s, r) => s + (r.distance || 0), 0) / total : 0
+    const avgDistance =
+      total > 0 ? rows.reduce((s, r) => s + (r.distance || 0), 0) / total : 0
     const totalValue = rows.reduce((s, r) => s + (r.estimatedCost || 0), 0)
     return { total, avgDistance, totalValue }
   }, [rows])
@@ -224,12 +272,10 @@ export default function TechnicianRequests() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Available Requests</h1>
           <p className="text-slate-500 mt-1">
-            Every pending vehicle-problem request, updating automatically.
+            Every pending vehicle-problem request, updating in realtime.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {locationBadge()}
-        </div>
+        <div className="flex items-center gap-2">{locationBadge()}</div>
       </div>
 
       {locationError && (
@@ -268,7 +314,8 @@ export default function TechnicianRequests() {
                 You are not registered as a technician yet
               </p>
               <p className="text-sm text-slate-600 mt-1">
-                You can watch this list, but you must submit the technician application before you can accept jobs.
+                You can watch this list, but you must submit the technician
+                application before you can accept jobs.
               </p>
               <Link
                 to="/technician/register"
@@ -288,7 +335,8 @@ export default function TechnicianRequests() {
       ) : rows.length === 0 ? (
         <Card className="p-8 text-center">
           <p className="text-slate-500">
-            No pending requests right now. New customer requests will appear here automatically.
+            No pending requests right now. New customer requests will appear
+            here automatically.
           </p>
         </Card>
       ) : (
@@ -299,20 +347,21 @@ export default function TechnicianRequests() {
             return (
               <Card key={r.id} className="p-5" hover>
                 <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                  
                   {/* VEHICLE IMAGE THUMBNAIL */}
                   {r.vehiclePhoto ? (
                     <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
-                      <img 
-                        src={r.vehiclePhoto} 
-                        alt="Vehicle" 
+                      <img
+                        src={r.vehiclePhoto}
+                        alt="Vehicle"
                         className="w-full h-full object-cover"
                       />
                     </div>
                   ) : (
                     <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
                       <Car size={24} className="mb-1" />
-                      <span className="text-[10px] uppercase font-semibold">No Photo</span>
+                      <span className="text-[10px] uppercase font-semibold">
+                        No Photo
+                      </span>
                     </div>
                   )}
 
@@ -336,7 +385,9 @@ export default function TechnicianRequests() {
                         <Clock size={12} /> {r.distance} km away
                       </span>
                       {r.customerName && (
-                        <span className="text-slate-400">by {r.customerName}</span>
+                        <span className="text-slate-400">
+                          by {r.customerName}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -352,11 +403,14 @@ export default function TechnicianRequests() {
                       size="sm"
                       onClick={() => accept(r.id)}
                       disabled={isBusy || !canAccept}
-                      title={!canAccept ? 'Waiting for your location' : 'Accept'}
+                      title={
+                        !canAccept ? 'Waiting for your location' : 'Accept'
+                      }
                     >
                       {isBusy ? (
                         <>
-                          <Loader2 size={14} className="animate-spin" /> Accepting
+                          <Loader2 size={14} className="animate-spin" />{' '}
+                          Accepting
                         </>
                       ) : !canAccept ? (
                         <>
@@ -385,12 +439,20 @@ export default function TechnicianRequests() {
           <div className="flex items-start gap-3">
             <div
               className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 ${
-                modal.type === 'success' ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'
+                modal.type === 'success'
+                  ? 'bg-green-50 text-green-600'
+                  : 'bg-red-50 text-red-600'
               }`}
             >
-              {modal.type === 'success' ? <CheckCircle2 size={22} /> : <AlertTriangle size={22} />}
+              {modal.type === 'success' ? (
+                <CheckCircle2 size={22} />
+              ) : (
+                <AlertTriangle size={22} />
+              )}
             </div>
-            <p className="text-sm text-slate-700 leading-relaxed pt-1">{modal.message}</p>
+            <p className="text-sm text-slate-700 leading-relaxed pt-1">
+              {modal.message}
+            </p>
           </div>
           <div className="flex justify-end">
             <Button
