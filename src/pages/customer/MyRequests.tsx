@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   MapPin,
@@ -15,20 +15,26 @@ import {
   MessageCircle,
   Navigation,
   Car,
+  X,
 } from 'lucide-react'
 import { customerApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
+import { useToast } from '../../context/ToastContext'
 import { getSocket } from '../../lib/socket'
+import { playAlertSound } from '../../lib/notify'
 import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
 import Modal from '../../components/ui/Modal'
 import CustomerLocationTracker from '../../components/CustomerLocationTracker'
-import LiveLocationModal from '../../components/LiveLocationModal'
 import CallModal from '../../components/CallModal'
+import RequestMap from '../../components/RequestMap'
 
 const statusColor = (s: string) => {
-  const map: Record<string, 'yellow' | 'blue' | 'purple' | 'green' | 'red' | 'gray'> = {
+  const map: Record<
+    string,
+    'yellow' | 'blue' | 'purple' | 'green' | 'red' | 'gray'
+  > = {
     pending: 'yellow',
     taken: 'blue',
     processing: 'purple',
@@ -47,9 +53,20 @@ interface ModalState {
 
 type LiveState = 'connecting' | 'live' | 'offline'
 
+function parseLatLng(location?: string): { lat: number; lng: number } | null {
+  if (!location) return null
+  const parts = location.split(',').map((p) => Number(p.trim()))
+  if (parts.length === 2 && parts.every((n) => Number.isFinite(n))) {
+    return { lat: parts[0], lng: parts[1] }
+  }
+  return null
+}
+
 export default function MyRequests() {
   const nav = useNavigate()
   const { user } = useAuth()
+  const { pushToast } = useToast()
+
   const [requests, setRequests] = useState<ApiRequest[]>([])
   const [loading, setLoading] = useState(true)
   const [liveState, setLiveState] = useState<LiveState>('connecting')
@@ -66,6 +83,11 @@ export default function MyRequests() {
     message: '',
   })
 
+  // Track previous status per request so we can detect "became taken"
+  const prevStatusRef = useRef<Map<string, string>>(new Map())
+  // Track which requests already showed the "taken" toast so we don't repeat
+  const toastsShownRef = useRef<Set<string>>(new Set())
+
   // ── 1. Initial REST load ──────────────────────────────────────
   useEffect(() => {
     if (!user) {
@@ -76,7 +98,11 @@ export default function MyRequests() {
     customerApi
       .listRequests(user.userId)
       .then((rows) => {
-        if (!cancelled) setRequests(rows)
+        if (!cancelled) {
+          setRequests(rows)
+          // Seed prevStatus so we don't toast on existing state
+          rows.forEach((r) => prevStatusRef.current.set(r.id, r.status))
+        }
       })
       .catch((e) => console.error('[MyRequests] initial load failed:', e))
       .finally(() => {
@@ -87,17 +113,15 @@ export default function MyRequests() {
     }
   }, [user?.userId])
 
-  // ── 2. Realtime via Socket.IO (replaces EventSource + polling) ─
+  // ── 2. Realtime via Socket.IO ─────────────────────────────────
   useEffect(() => {
     if (!user?.userId) return
 
     const socket = getSocket()
     const cid = user.userId
 
-    // Join this customer's room
     socket.emit('customer:watch', { customerId: cid })
 
-    // Live state driven by socket connection
     const onConnect = () => setLiveState('live')
     const onDisconnect = () => setLiveState('offline')
     const onConnectError = () => setLiveState('offline')
@@ -107,20 +131,51 @@ export default function MyRequests() {
     socket.on('disconnect', onDisconnect)
     socket.on('connect_error', onConnectError)
 
-    // Server pushes the full list on join + whenever it changes
     const onList = (payload: { requests: ApiRequest[] }) => {
-      setRequests(payload.requests || [])
+      const rows = payload.requests || []
+      setRequests(rows)
       setLoading(false)
+      // Update prevStatus to reflect the new snapshot
+      rows.forEach((r) => prevStatusRef.current.set(r.id, r.status))
     }
 
-    // Single-request updates (taken / paid / updated / new)
     const onUpdated = (r: ApiRequest) => {
+      const prevStatus = prevStatusRef.current.get(r.id)
+      const justBecameTaken =
+        prevStatus !== 'taken' && r.status === 'taken' && !toastsShownRef.current.has(r.id)
+
+      if (justBecameTaken) {
+        toastsShownRef.current.add(r.id)
+        const techName = r.technicianName?.trim() || 'A technician'
+
+        // 🔊 Sound alert
+        playAlertSound()
+
+        // 🟢 Green toast — top of screen
+        pushToast({
+          type: 'success',
+          title: `${techName} is coming to fix your ${r.vehicleName || 'vehicle'}`,
+          message: r.technicianPhone
+            ? `They accepted your request and are on the way. Contact: ${r.technicianPhone}`
+            : 'They accepted your request and are on the way.',
+          duration: 8000,
+        })
+      }
+
+      // Save the new status for next comparison
+      prevStatusRef.current.set(r.id, r.status)
+
+      // Update list + tracking modal
       setRequests((prev) =>
         prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)),
+      )
+      setTrackingRequest((prev) =>
+        prev && prev.id === r.id ? { ...prev, ...r } : prev,
       )
     }
 
     const onNew = (r: ApiRequest) => {
+      prevStatusRef.current.set(r.id, r.status)
       setRequests((prev) => {
         if (prev.some((x) => x.id === r.id)) return prev
         return [r, ...prev]
@@ -143,7 +198,63 @@ export default function MyRequests() {
       socket.off('request:paid', onUpdated)
       socket.off('requests:new', onNew)
     }
-  }, [user?.userId])
+  }, [user?.userId, pushToast])
+
+  // ── 3. Realtime technician location for the tracking modal ────
+  useEffect(() => {
+    if (!trackingRequest?.id || !user?.userId) return
+    const socket = getSocket()
+    const rid = trackingRequest.id
+
+    socket.emit('req:join', { requestId: rid })
+
+    const onTechLocation = (patch: {
+      requestId?: string
+      technicianLat?: number
+      technicianLng?: number
+      lat?: number
+      lng?: number
+    }) => {
+      if (patch.requestId && patch.requestId !== rid) return
+      setTrackingRequest((prev) => {
+        if (!prev || prev.id !== rid) return prev
+        return {
+          ...prev,
+          technicianLat:
+            typeof patch.technicianLat === 'number'
+              ? patch.technicianLat
+              : typeof patch.lat === 'number'
+                ? patch.lat
+                : prev.technicianLat,
+          technicianLng:
+            typeof patch.technicianLng === 'number'
+              ? patch.technicianLng
+              : typeof patch.lng === 'number'
+                ? patch.lng
+                : prev.technicianLng,
+        }
+      })
+    }
+
+    socket.on('location:technician', onTechLocation)
+    socket.on('location:customer', onTechLocation)
+
+    return () => {
+      socket.off('location:technician', onTechLocation)
+      socket.off('location:customer', onTechLocation)
+      socket.emit('req:leave', { requestId: rid })
+    }
+  }, [trackingRequest?.id, user?.userId])
+
+  // ── 4. Close the tracking modal on Escape ─────────────────────
+  useEffect(() => {
+    if (!trackingRequest) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTrackingRequest(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [trackingRequest])
 
   const stats = useMemo(() => {
     const active = requests.filter((r) =>
@@ -213,7 +324,9 @@ export default function MyRequests() {
         </div>
         <div className="flex items-center gap-3">
           {badge()}
-          <Button onClick={() => nav('/customer/request/new')}>New Request</Button>
+          <Button onClick={() => nav('/customer/request/new')}>
+            New Request
+          </Button>
         </div>
       </div>
 
@@ -245,135 +358,160 @@ export default function MyRequests() {
         </Card>
       ) : (
         <div className="grid gap-4">
-          {requests.map((r) => (
-            <div key={r.id}>
-              <CustomerLocationTracker requestId={r.id} status={r.status} />
+          {requests.map((r) => {
+            const customerCoords = parseLatLng(r.location)
+            const techCoords =
+              typeof r.technicianLat === 'number' &&
+              typeof r.technicianLng === 'number'
+                ? { lat: r.technicianLat, lng: r.technicianLng }
+                : null
 
-              <Card className="p-5" hover>
-                <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                  {r.vehiclePhoto ? (
-                    <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
-                      <img
-                        src={r.vehiclePhoto}
-                        alt="Vehicle"
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                  ) : (
-                    <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
-                      <Car size={24} className="mb-1" />
-                      <span className="text-[10px] uppercase font-semibold">
-                        No Photo
-                      </span>
-                    </div>
-                  )}
+            return (
+              <div key={r.id}>
+                <CustomerLocationTracker requestId={r.id} status={r.status} />
 
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-3 mb-2">
-                      <Badge color={statusColor(r.status)}>{r.status}</Badge>
-                      <span className="text-xs text-slate-400">#{r.id}</span>
-                    </div>
-                    <h3 className="font-bold text-slate-900">{r.problemType}</h3>
-                    <p className="text-sm text-slate-500 mt-1">
-                      {r.vehicleName} {r.vehicleModel} • {r.plateNumber}
-                    </p>
-                    <div className="flex items-center gap-4 mt-3 text-xs text-slate-500 flex-wrap">
-                      <span className="flex items-center gap-1">
-                        <MapPin size={12} /> {r.location}
-                      </span>
-                      <span>{r.distance} km</span>
-                      {r.technicianName && (
-                        <span className="text-brand-600 font-semibold">
-                          Tech: {r.technicianName}
+                <Card className="p-5" hover>
+                  <div className="flex flex-col lg:flex-row lg:items-start gap-4">
+                    {r.vehiclePhoto ? (
+                      <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
+                        <img
+                          src={r.vehiclePhoto}
+                          alt="Vehicle"
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
+                        <Car size={24} className="mb-1" />
+                        <span className="text-[10px] uppercase font-semibold">
+                          No Photo
                         </span>
-                      )}
-                    </div>
-                  </div>
+                      </div>
+                    )}
 
-                  <div className="flex items-center gap-3 lg:flex-col lg:items-end shrink-0 lg:ml-4">
-                    <div className="text-right">
-                      <p className="text-xs text-slate-500">Estimated</p>
-                      <p className="text-lg font-bold text-slate-900">
-                        {(r.estimatedCost || 0).toLocaleString()} TZS
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-3 mb-2">
+                        <Badge color={statusColor(r.status)}>{r.status}</Badge>
+                        <span className="text-xs text-slate-400">#{r.id}</span>
+                      </div>
+                      <h3 className="font-bold text-slate-900">
+                        {r.problemType}
+                      </h3>
+                      <p className="text-sm text-slate-500 mt-1">
+                        {r.vehicleName} {r.vehicleModel} • {r.plateNumber}
                       </p>
+                      <div className="flex items-center gap-4 mt-3 text-xs text-slate-500 flex-wrap">
+                        <span className="flex items-center gap-1">
+                          <MapPin size={12} /> {r.location}
+                        </span>
+                        <span>{r.distance} km</span>
+                        {r.technicianName && (
+                          <span className="text-brand-600 font-semibold">
+                            Tech: {r.technicianName}
+                          </span>
+                        )}
+                      </div>
+
+                      {(customerCoords || techCoords) && (
+                        <div className="mt-4">
+                          <RequestMap
+                            customerLat={customerCoords?.lat}
+                            customerLng={customerCoords?.lng}
+                            technicianLat={techCoords?.lat}
+                            technicianLng={techCoords?.lng}
+                            customerName={r.customerName || 'You'}
+                            technicianName={r.technicianName || 'Technician'}
+                            height="220px"
+                          />
+                        </div>
+                      )}
                     </div>
-                    <div className="flex gap-2 flex-wrap justify-end">
-                      {r.technicianName && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setSelected(r)}
-                          >
-                            <Eye size={14} /> View Tech
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="text-brand-600 border-brand-200 bg-brand-50 hover:bg-brand-100"
-                            onClick={() => setTrackingRequest(r)}
-                          >
-                            <Navigation size={14} /> Track Live
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setCallTarget(r)}
-                          >
-                            <Phone size={14} /> Call
-                          </Button>
-                          <Button
-                            size="sm"
-                            className="bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center gap-1.5"
-                            onClick={() => nav(`/chat/${r.id}`)}
-                          >
-                            <MessageCircle size={14} /> Chat
-                          </Button>
-                        </>
-                      )}
 
-                      {r.status === 'taken' && (
-                        <Button
-                          size="sm"
-                          onClick={() => nav(`/customer/payment/${r.id}`)}
-                        >
-                          <CreditCard size={14} /> Pay Now
-                        </Button>
-                      )}
+                    <div className="flex items-center gap-3 lg:flex-col lg:items-end shrink-0 lg:ml-4">
+                      <div className="text-right">
+                        <p className="text-xs text-slate-500">Estimated</p>
+                        <p className="text-lg font-bold text-slate-900">
+                          {(r.estimatedCost || 0).toLocaleString()} TZS
+                        </p>
+                      </div>
+                      <div className="flex gap-2 flex-wrap justify-end">
+                        {r.technicianName && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setSelected(r)}
+                            >
+                              <Eye size={14} /> View Tech
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="text-brand-600 border-brand-200 bg-brand-50 hover:bg-brand-100"
+                              onClick={() => setTrackingRequest(r)}
+                            >
+                              <Navigation size={14} /> Track Live
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setCallTarget(r)}
+                            >
+                              <Phone size={14} /> Call
+                            </Button>
+                            <Button
+                              size="sm"
+                              className="bg-brand-600 hover:bg-brand-700 text-white inline-flex items-center gap-1.5"
+                              onClick={() => nav(`/chat/${r.id}`)}
+                            >
+                              <MessageCircle size={14} /> Chat
+                            </Button>
+                          </>
+                        )}
 
-                      {r.status === 'cancelled' ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => nav('/customer/request/new')}
-                        >
-                          <RotateCcw size={14} /> Re-order
-                        </Button>
-                      ) : r.status !== 'paid' ? (
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          onClick={() => cancel(r.id)}
-                          disabled={cancelling === r.id}
-                        >
-                          {cancelling === r.id ? (
-                            <>
-                              <Loader2 size={14} className="animate-spin" />{' '}
-                              Cancelling
-                            </>
-                          ) : (
-                            <>
-                              <XCircle size={14} /> Cancel
-                            </>
-                          )}
-                        </Button>
-                      ) : null}
+                        {r.status === 'taken' && (
+                          <Button
+                            size="sm"
+                            onClick={() => nav(`/customer/payment/${r.id}`)}
+                          >
+                            <CreditCard size={14} /> Pay Now
+                          </Button>
+                        )}
+
+                        {r.status === 'cancelled' ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => nav('/customer/request/new')}
+                          >
+                            <RotateCcw size={14} /> Re-order
+                          </Button>
+                        ) : r.status !== 'paid' ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            onClick={() => cancel(r.id)}
+                            disabled={cancelling === r.id}
+                          >
+                            {cancelling === r.id ? (
+                              <>
+                                <Loader2 size={14} className="animate-spin" />{' '}
+                                Cancelling
+                              </>
+                            ) : (
+                              <>
+                                <XCircle size={14} /> Cancel
+                              </>
+                            )}
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
-                </div>
-              </Card>
-            </div>
-          ))}
+                </Card>
+              </div>
+            )
+          })}
         </div>
       )}
 
@@ -424,14 +562,70 @@ export default function MyRequests() {
         )}
       </Modal>
 
-      {/* Live Tracking Modal */}
-      <LiveLocationModal
-        requestId={trackingRequest?.id || null}
-        customerName={trackingRequest?.technicianName || 'Technician'}
-        onClose={() => setTrackingRequest(null)}
-      />
+      {/* ── Live Tracking Modal ─────────────────────────────────── */}
+      {trackingRequest && (
+        <div
+          className="fixed inset-0 z-[1000] bg-slate-950/70 flex items-center justify-center p-4"
+          onClick={() => setTrackingRequest(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live tracking"
+        >
+          <div
+            className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header — prominent Close button */}
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-lg font-bold text-slate-900 truncate">
+                  Live tracking —{' '}
+                  {trackingRequest.technicianName || 'Technician'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Request #{trackingRequest.id}
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setTrackingRequest(null)}
+                aria-label="Close tracking"
+              >
+                <X size={16} /> Close
+              </Button>
+            </div>
 
-      {/* Call Modal (Customer calling Technician) */}
+            {/* Map */}
+            <div className="p-4 overflow-y-auto">
+              <RequestMap
+                customerLat={parseLatLng(trackingRequest.location)?.lat}
+                customerLng={parseLatLng(trackingRequest.location)?.lng}
+                technicianLat={trackingRequest.technicianLat}
+                technicianLng={trackingRequest.technicianLng}
+                customerName={trackingRequest.customerName || 'You'}
+                technicianName={
+                  trackingRequest.technicianName || 'Technician'
+                }
+                height="500px"
+                zoom={15}
+              />
+            </div>
+
+            {/* Footer */}
+            <div className="p-4 border-t border-slate-100 flex justify-end gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setTrackingRequest(null)}
+              >
+                Close
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Call Modal */}
       {callTarget && (
         <CallModal
           roomId={callTarget.id}

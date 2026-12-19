@@ -11,6 +11,8 @@ import {
   Car,
   Wifi,
   WifiOff,
+  Navigation,
+  X,
 } from 'lucide-react'
 import { technicianApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
@@ -19,8 +21,8 @@ import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
 import Modal from '../../components/ui/Modal'
-import LiveLocationModal from '../../components/LiveLocationModal'
 import CallModal from '../../components/CallModal'
+import RequestMap from '../../components/RequestMap'
 
 interface ModalState {
   open: boolean
@@ -31,6 +33,11 @@ interface ModalState {
 
 type LiveState = 'connecting' | 'live' | 'offline'
 
+interface Coords {
+  lat: number
+  lng: number
+}
+
 const statusColor = (s: string): 'yellow' | 'blue' | 'purple' | 'green' | 'red' | 'gray' => {
   if (s === 'pending') return 'yellow'
   if (s === 'taken') return 'blue'
@@ -38,6 +45,16 @@ const statusColor = (s: string): 'yellow' | 'blue' | 'purple' | 'green' | 'red' 
   if (s === 'paid') return 'green'
   if (s === 'cancelled') return 'red'
   return 'gray'
+}
+
+// Parse "lat, lng" string → { lat, lng } | null
+function parseLatLng(location?: string): Coords | null {
+  if (!location) return null
+  const parts = location.split(',').map((p) => Number(p.trim()))
+  if (parts.length === 2 && parts.every((n) => Number.isFinite(n))) {
+    return { lat: parts[0], lng: parts[1] }
+  }
+  return null
 }
 
 export default function MyJobs() {
@@ -50,12 +67,25 @@ export default function MyJobs() {
   const [mapTarget, setMapTarget] = useState<ApiRequest | null>(null)
   const [callTarget, setCallTarget] = useState<ApiRequest | null>(null)
 
+  // Technician's own location (for the map)
+  const [coords, setCoords] = useState<Coords | null>(null)
+
   const [modal, setModal] = useState<ModalState>({
     open: false,
     type: 'success',
     title: '',
     message: '',
   })
+
+  // ── Get technician's location once ────────────────────────────
+  useEffect(() => {
+    if (!('geolocation' in navigator)) return
+    navigator.geolocation.getCurrentPosition(
+      (pos) => setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      () => {},
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 },
+    )
+  }, [])
 
   // ── Load technician profile + initial jobs (REST) ─────────────
   useEffect(() => {
@@ -85,7 +115,6 @@ export default function MyJobs() {
 
     const socket = getSocket()
 
-    // Live badge state
     const onConnect = () => setLiveState('live')
     const onDisconnect = () => setLiveState('offline')
     const onConnectError = () => setLiveState('offline')
@@ -95,26 +124,46 @@ export default function MyJobs() {
     socket.on('disconnect', onDisconnect)
     socket.on('connect_error', onConnectError)
 
-    // Watch individual requests this technician has accepted
+    // Watch individual requests
     jobs.forEach((j) => socket.emit('req:join', { requestId: j.id }))
 
-    // A customer pays / cancels / updates — the server emits request:updated
-    // to the `req:<rid>` room the technician is in
     const onUpdated = (r: ApiRequest) => {
       setJobs((prev) => prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)))
+      setMapTarget((prev) => (prev && prev.id === r.id ? { ...prev, ...r } : prev))
     }
 
     const onPaid = (r: ApiRequest) => {
       setJobs((prev) => prev.map((x) => (x.id === r.id ? { ...x, ...r } : x)))
+      setMapTarget((prev) => (prev && prev.id === r.id ? { ...prev, ...r } : prev))
     }
 
-    // The technician's own list gets refreshed via technician:requests
-    // when another tech accepts (doesn't affect MyJobs) or when this
-    // tech accepts another request (already added via REST).
-    // But the customer-side pay is broadcast via request:paid — handled above.
+    // Customer location updates while the Track modal is open
+    const onCustomerLocation = (patch: {
+      requestId?: string
+      lat?: number
+      lng?: number
+    }) => {
+      if (typeof patch.lat !== 'number' || typeof patch.lng !== 'number') return
+      setMapTarget((prev) => {
+        if (!prev) return prev
+        if (patch.requestId && patch.requestId !== prev.id) return prev
+        return { ...prev, location: `${patch.lat}, ${patch.lng}` }
+      })
+      // Also update the job's stored location so the card stays in sync
+      if (patch.requestId) {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === patch.requestId
+              ? { ...j, location: `${patch.lat}, ${patch.lng}` }
+              : j,
+          ),
+        )
+      }
+    }
 
     socket.on('request:updated', onUpdated)
     socket.on('request:paid', onPaid)
+    socket.on('location:customer', onCustomerLocation)
 
     return () => {
       socket.off('connect', onConnect)
@@ -122,18 +171,47 @@ export default function MyJobs() {
       socket.off('connect_error', onConnectError)
       socket.off('request:updated', onUpdated)
       socket.off('request:paid', onPaid)
-      // optionally leave the req rooms on unmount
+      socket.off('location:customer', onCustomerLocation)
       jobs.forEach((j) => socket.emit('req:leave', { requestId: j.id }))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.userId, me?.id])
 
-  // Re-join rooms when jobs list changes (new job accepted while on page)
+  // ── Join the req room of the tracking target when opened ──────
   useEffect(() => {
-    if (!user?.userId || !me?.id) return
+    if (!mapTarget?.id || !user?.userId) return
     const socket = getSocket()
-    jobs.forEach((j) => socket.emit('req:join', { requestId: j.id }))
-  }, [jobs, user?.userId, me?.id])
+    socket.emit('req:join', { requestId: mapTarget.id })
+    return () => {
+      socket.emit('req:leave', { requestId: mapTarget.id })
+    }
+  }, [mapTarget?.id, user?.userId])
+
+  // ── Push the technician's own location to the customer ────────
+  // Every 15 seconds, PATCH the current coordinates to the backend
+  // so the customer's Track Live map updates in realtime.
+  useEffect(() => {
+    if (!coords || jobs.length === 0) return
+
+    const activeJobs = jobs.filter((j) =>
+      ['taken', 'processing'].includes(j.status),
+    )
+    if (activeJobs.length === 0) return
+
+    const push = () => {
+      activeJobs.forEach((j) => {
+        fetch(`${import.meta.env.VITE_API_URL}/api/technician/jobs/${j.id}/location/`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lat: coords.lat, lng: coords.lng }),
+        }).catch(() => {})
+      })
+    }
+
+    push()
+    const t = setInterval(push, 15000)
+    return () => clearInterval(t)
+  }, [coords, jobs])
 
   const active = jobs.filter((j) => ['taken', 'processing'].includes(j.status))
   const completed = jobs.filter((j) => j.status === 'paid')
@@ -252,87 +330,167 @@ export default function MyJobs() {
         </Card>
       ) : (
         <div className="space-y-4">
-          {jobs.map((j) => (
-            <Card key={j.id} className="p-5" hover>
-              <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                {j.vehiclePhoto ? (
-                  <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
-                    <img
-                      src={j.vehiclePhoto}
-                      alt="Vehicle"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                ) : (
-                  <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
-                    <Car size={24} className="mb-1" />
-                    <span className="text-[10px] uppercase font-semibold">No Photo</span>
-                  </div>
-                )}
+          {jobs.map((j) => {
+            const customerCoords = parseLatLng(j.location)
+            const techCoords =
+              typeof j.technicianLat === 'number' &&
+              typeof j.technicianLng === 'number'
+                ? { lat: j.technicianLat, lng: j.technicianLng }
+                : coords
 
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-3 mb-2">
-                    <Badge color={statusColor(j.status)}>{j.status}</Badge>
-                    <span className="text-xs text-slate-400">#{j.id}</span>
-                  </div>
-                  <h3 className="font-bold text-slate-900">{j.problemType}</h3>
-                  <p className="text-sm text-slate-500 mt-1">
-                    {j.vehicleName} {j.vehicleModel} • {j.plateNumber}
-                  </p>
-                  <div className="flex items-center gap-4 mt-3 text-xs text-slate-500 flex-wrap">
-                    <span className="flex items-center gap-1">
-                      <MapPin size={12} /> {j.location}
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <Clock size={12} /> {j.distance} km
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <Phone size={12} /> {j.customerPhone}
-                    </span>
-                  </div>
-                </div>
+            return (
+              <Card key={j.id} className="p-5" hover>
+                <div className="flex flex-col lg:flex-row lg:items-start gap-4">
+                  {j.vehiclePhoto ? (
+                    <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
+                      <img
+                        src={j.vehiclePhoto}
+                        alt="Vehicle"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  ) : (
+                    <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center text-slate-400">
+                      <Car size={24} className="mb-1" />
+                      <span className="text-[10px] uppercase font-semibold">No Photo</span>
+                    </div>
+                  )}
 
-                <div className="flex flex-col items-end gap-2 shrink-0 lg:ml-4">
-                  <p className="text-lg font-bold text-slate-900">
-                    {(j.estimatedCost || 0).toLocaleString()} TZS
-                  </p>
-                  <div className="flex gap-2 flex-wrap justify-end">
-                    <Button size="sm" variant="outline" onClick={() => setMapTarget(j)}>
-                      <MapPin size={14} /> Track Customer
-                    </Button>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-3 mb-2">
+                      <Badge color={statusColor(j.status)}>{j.status}</Badge>
+                      <span className="text-xs text-slate-400">#{j.id}</span>
+                    </div>
+                    <h3 className="font-bold text-slate-900">{j.problemType}</h3>
+                    <p className="text-sm text-slate-500 mt-1">
+                      {j.vehicleName} {j.vehicleModel} • {j.plateNumber}
+                    </p>
+                    <div className="flex items-center gap-4 mt-3 text-xs text-slate-500 flex-wrap">
+                      <span className="flex items-center gap-1">
+                        <MapPin size={12} /> {j.location}
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <Clock size={12} /> {j.distance} km
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <Phone size={12} /> {j.customerPhone}
+                      </span>
+                    </div>
 
-                    <Button size="sm" variant="outline" onClick={() => setCallTarget(j)}>
-                      <Phone size={14} /> Call
-                    </Button>
-
-                    <Button size="sm" onClick={() => nav(`/chat/${j.id}`)}>
-                      <MessageCircle size={14} /> Chat
-                    </Button>
-
-                    {j.status === 'taken' && (
-                      <Button size="sm" variant="primary" onClick={() => startJob(j.id)}>
-                        <Car size={14} /> Start Job
-                      </Button>
-                    )}
-
-                    {j.status === 'processing' && (
-                      <Button size="sm" variant="primary" onClick={() => markPaid(j.id)}>
-                        <CheckCircle2 size={14} /> Mark Paid
-                      </Button>
+                    {/* Inline mini map */}
+                    {(customerCoords || techCoords) && (
+                      <div className="mt-4">
+                        <RequestMap
+                          customerLat={customerCoords?.lat}
+                          customerLng={customerCoords?.lng}
+                          technicianLat={techCoords?.lat}
+                          technicianLng={techCoords?.lng}
+                          customerName={j.customerName || 'Customer'}
+                          technicianName={me?.fullName || 'You'}
+                          height="220px"
+                        />
+                      </div>
                     )}
                   </div>
+
+                  <div className="flex flex-col items-end gap-2 shrink-0 lg:ml-4">
+                    <p className="text-lg font-bold text-slate-900">
+                      {(j.estimatedCost || 0).toLocaleString()} TZS
+                    </p>
+                    <div className="flex gap-2 flex-wrap justify-end">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="text-brand-600 border-brand-200 bg-brand-50 hover:bg-brand-100"
+                        onClick={() => setMapTarget(j)}
+                      >
+                        <Navigation size={14} /> Track Customer
+                      </Button>
+
+                      <Button size="sm" variant="outline" onClick={() => setCallTarget(j)}>
+                        <Phone size={14} /> Call
+                      </Button>
+
+                      <Button size="sm" onClick={() => nav(`/chat/${j.id}`)}>
+                        <MessageCircle size={14} /> Chat
+                      </Button>
+
+                      {j.status === 'taken' && (
+                        <Button size="sm" variant="primary" onClick={() => startJob(j.id)}>
+                          <Car size={14} /> Start Job
+                        </Button>
+                      )}
+
+                      {j.status === 'processing' && (
+                        <Button size="sm" variant="primary" onClick={() => markPaid(j.id)}>
+                          <CheckCircle2 size={14} /> Mark Paid
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </Card>
-          ))}
+              </Card>
+            )
+          })}
         </div>
       )}
 
-      <LiveLocationModal
-        requestId={mapTarget?.id || null}
-        customerName={mapTarget?.customerName || ''}
-        onClose={() => setMapTarget(null)}
-      />
+      {/* ── Track Customer — full-screen map modal ──────────────── */}
+      {mapTarget && (
+        <div className="fixed inset-0 z-[1000] bg-slate-950/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Track customer — {mapTarget.customerName || 'Customer'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Request #{mapTarget.id} • {mapTarget.location}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMapTarget(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
+                aria-label="Close"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-4">
+              {(() => {
+                const c = parseLatLng(mapTarget.location)
+                const t =
+                  typeof mapTarget.technicianLat === 'number' &&
+                  typeof mapTarget.technicianLng === 'number'
+                    ? { lat: mapTarget.technicianLat, lng: mapTarget.technicianLng }
+                    : coords
+                return (
+                  <RequestMap
+                    customerLat={c?.lat}
+                    customerLng={c?.lng}
+                    technicianLat={t?.lat}
+                    technicianLng={t?.lng}
+                    customerName={mapTarget.customerName || 'Customer'}
+                    technicianName={me?.fullName || 'You'}
+                    height="500px"
+                    zoom={15}
+                  />
+                )
+              })()}
+            </div>
+            <div className="p-4 border-t border-slate-100 flex justify-end gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setCallTarget(mapTarget)}
+              >
+                <Phone size={14} /> Call customer
+              </Button>
+              <Button onClick={() => setMapTarget(null)}>Close</Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {callTarget && (
         <CallModal

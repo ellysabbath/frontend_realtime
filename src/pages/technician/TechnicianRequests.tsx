@@ -17,6 +17,11 @@ import Card from '../../components/ui/Card'
 import Badge from '../../components/ui/Badge'
 import Button from '../../components/ui/Button'
 import Modal from '../../components/ui/Modal'
+import {
+  playAlertSound,
+  showBrowserNotification,
+  requestNotificationPermission,
+} from '../../lib/notify'
 
 interface ModalState {
   open: boolean
@@ -46,10 +51,14 @@ export default function TechnicianRequests() {
     message: '',
   })
 
-  // Location state
   const [coords, setCoords] = useState<Coords | null>(null)
   const [locationError, setLocationError] = useState<string | null>(null)
   const [locating, setLocating] = useState(true)
+
+  // ── Ask for notification permission once on mount ─────────────
+  useEffect(() => {
+    requestNotificationPermission().catch(() => {})
+  }, [])
 
   // ── Technician profile ────────────────────────────────────────
   useEffect(() => {
@@ -97,7 +106,7 @@ export default function TechnicianRequests() {
     )
   }, [])
 
-  // ── Realtime available requests (Socket.IO — replaces polling) ─
+  // ── Realtime available requests ───────────────────────────────
   useEffect(() => {
     if (!user?.userId) {
       setLoading(false)
@@ -105,42 +114,42 @@ export default function TechnicianRequests() {
     }
 
     const socket = getSocket()
-
-    // 1) Subscribe to the technicians room
     socket.emit('technician:watch')
 
-    // 2) The server sends an immediate snapshot on join
     const onList = (payload: { requests: ApiRequest[] }) => {
       setRows(payload.requests || [])
       setLoading(false)
     }
 
-    // 3) When a new request is created (customer side), the server
-    //    also emits technician:requests again — but listen for
-    //    `requests:new` too in case we want to react (e.g. toast).
+    // ★ New request arrives → play sound + push notification
     const onNew = (r: ApiRequest) => {
       setRows((prev) => {
         if (prev.some((x) => x.id === r.id)) return prev
         return [r, ...prev]
       })
+
+      // 🔊 Sound
+      playAlertSound()
+
+      // 🔔 Browser (OS) notification — works even if tab is minimised
+      showBrowserNotification(
+        '🚗 New job available',
+        `${r.customerName || 'A customer'} needs help: ${r.problemType} in ${r.location}`,
+        `job-${r.id}`,
+      )
     }
 
-    // 4) When a request is accepted by another technician,
-    //    server emits technician:requests — handled by onList.
-    //    Also listen for `request:taken` if we're watching a specific rid.
     socket.on('technician:requests', onList)
     socket.on('requests:new', onNew)
 
-    // 5) Fallback REST fetch in case the socket connects slowly
+    // Fallback REST fetch if socket is slow
     technicianApi
       .availableRequests()
       .then((data) => {
         setRows((prev) => (prev.length ? prev : data))
         setLoading(false)
       })
-      .catch(() => {
-        setLoading(false)
-      })
+      .catch(() => setLoading(false))
 
     return () => {
       socket.off('technician:requests', onList)
@@ -170,7 +179,7 @@ export default function TechnicianRequests() {
     )
   }
 
-  // ── Accept a request ──────────────────────────────────────────
+  // ── Accept ────────────────────────────────────────────────────
   const accept = async (id: string) => {
     if (!user) {
       setModal({
@@ -210,9 +219,6 @@ export default function TechnicianRequests() {
         coords.lat,
         coords.lng,
       )
-      // Optimistically remove the accepted request from the list.
-      // The server will also emit `technician:requests` which
-      // replaces the list authoritatively.
       setRows((prev) => prev.filter((r) => r.id !== id))
       setModal({
         open: true,
@@ -347,7 +353,6 @@ export default function TechnicianRequests() {
             return (
               <Card key={r.id} className="p-5" hover>
                 <div className="flex flex-col lg:flex-row lg:items-start gap-4">
-                  {/* VEHICLE IMAGE THUMBNAIL */}
                   {r.vehiclePhoto ? (
                     <div className="w-full lg:w-32 h-32 shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
                       <img
