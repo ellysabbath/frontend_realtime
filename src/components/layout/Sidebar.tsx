@@ -21,6 +21,7 @@ import {
   BellOff,
   Sparkles,
   type LucideIcon,
+  TrendingUp,
 } from 'lucide-react'
 
 import { useAuth } from '../../context/AuthContext'
@@ -92,6 +93,7 @@ const ownerSections: MenuSection[] = [
       { to: '/owner/register', label: 'Register Garage', icon: Store },
       { to: '/owner/technicians', label: 'Technician Applications', icon: Users },
       { to: '/owner/documents', label: 'Garage Documents', icon: FileText },
+      { to: '/owner/profit', label: 'Profit & Cost', icon: TrendingUp }, 
       { to: '/owner/treaty', label: 'Treaty and Payment', icon: FileText },
     ],
   },

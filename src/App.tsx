@@ -46,6 +46,8 @@ import { useToast } from './context/ToastContext'
 import { getSocket } from './lib/socket'
 import { playAlertSound } from './lib/notify'
 import type { UserRole } from './context/AuthContext'
+import PayJob from './pages/technician/PayJob'
+import OwnerProfit from './pages/owner/OwnerProfit'
 
 const HOME: Record<UserRole, string> = {
   customer: '/customer/dashboard',
@@ -233,6 +235,7 @@ export default function App() {
           <Route path="revenue" element={<Revenue />} />
           <Route path="jobs" element={<MyJobs />} />
           <Route path="chat/:requestId" element={<ChatPage />} />
+          <Route path="pay/:id" element={<PayJob />} />
         </Route>
 
         {/* TECHNICIAN ONBOARDING */}
@@ -245,6 +248,7 @@ export default function App() {
           }
         >
           <Route index element={<TechnicianRegister />} />
+          
         </Route>
 
         {/* OWNER AREA */}
@@ -262,6 +266,7 @@ export default function App() {
           <Route path="documents/:id" element={<GarageDocuments />} />
           <Route path="technicians" element={<OwnerTech />} />
           <Route path="chat/:requestId" element={<ChatPage />} />
+          <Route path="profit" element={<OwnerProfit />} /> 
         </Route>
 
         {/* OWNER ONBOARDING */}

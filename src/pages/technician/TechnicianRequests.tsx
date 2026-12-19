@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   MapPin,
   Clock,
@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   UserPlus,
   Car,
+  ArrowRight,
 } from 'lucide-react'
 import { technicianApi, type ApiRequest } from '../../lib/api'
 import { useAuth } from '../../context/AuthContext'
@@ -38,6 +39,7 @@ interface Coords {
 }
 
 export default function TechnicianRequests() {
+  const nav = useNavigate()
   const { user } = useAuth()
   const [rows, setRows] = useState<ApiRequest[]>([])
   const [loading, setLoading] = useState(true)
@@ -55,7 +57,10 @@ export default function TechnicianRequests() {
   const [locationError, setLocationError] = useState<string | null>(null)
   const [locating, setLocating] = useState(true)
 
-  // ── Ask for notification permission once on mount ─────────────
+  // Navigate after successful accept — a ref tracks the pending redirect
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // ── Ask for notification permission once ─────────────────────
   useEffect(() => {
     requestNotificationPermission().catch(() => {})
   }, [])
@@ -121,17 +126,14 @@ export default function TechnicianRequests() {
       setLoading(false)
     }
 
-    // ★ New request arrives → play sound + push notification
     const onNew = (r: ApiRequest) => {
       setRows((prev) => {
         if (prev.some((x) => x.id === r.id)) return prev
         return [r, ...prev]
       })
 
-      // 🔊 Sound
       playAlertSound()
 
-      // 🔔 Browser (OS) notification — works even if tab is minimised
       showBrowserNotification(
         '🚗 New job available',
         `${r.customerName || 'A customer'} needs help: ${r.problemType} in ${r.location}`,
@@ -142,7 +144,6 @@ export default function TechnicianRequests() {
     socket.on('technician:requests', onList)
     socket.on('requests:new', onNew)
 
-    // Fallback REST fetch if socket is slow
     technicianApi
       .availableRequests()
       .then((data) => {
@@ -156,6 +157,15 @@ export default function TechnicianRequests() {
       socket.off('requests:new', onNew)
     }
   }, [user?.userId])
+
+  // Cleanup any pending redirect timer on unmount
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current) {
+        clearTimeout(redirectTimerRef.current)
+      }
+    }
+  }, [])
 
   // ── Retry location ────────────────────────────────────────────
   const retryLocation = () => {
@@ -219,7 +229,11 @@ export default function TechnicianRequests() {
         coords.lat,
         coords.lng,
       )
+
+      // Remove from the available list
       setRows((prev) => prev.filter((r) => r.id !== id))
+
+      // Show success modal with a Go-to-Jobs action
       setModal({
         open: true,
         type: 'success',
@@ -227,6 +241,12 @@ export default function TechnicianRequests() {
         message:
           'The request has been assigned to you. Your location and contact have been shared with the customer.',
       })
+
+      // Auto-navigate to My Jobs after 1.2s so the user can see the modal briefly
+      if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current)
+      redirectTimerRef.current = setTimeout(() => {
+        nav('/technician/jobs', { replace: true })
+      }, 1200)
     } catch (e: unknown) {
       setModal({
         open: true,
@@ -237,6 +257,17 @@ export default function TechnicianRequests() {
     } finally {
       setAccepting(null)
     }
+  }
+
+  // ── Manual "Go to My Jobs" from the modal ─────────────────────
+  const goToJobs = () => {
+    // Cancel the pending auto-redirect (we're navigating now)
+    if (redirectTimerRef.current) {
+      clearTimeout(redirectTimerRef.current)
+      redirectTimerRef.current = null
+    }
+    setModal({ ...modal, open: false })
+    nav('/technician/jobs', { replace: true })
   }
 
   const stats = useMemo(() => {
@@ -290,7 +321,7 @@ export default function TechnicianRequests() {
         </Card>
       )}
 
-      <div className="grid grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
         <Card className="p-4">
           <p className="text-xs text-slate-500">Open requests</p>
           <p className="text-2xl font-bold text-slate-900">{stats.total}</p>
@@ -435,6 +466,7 @@ export default function TechnicianRequests() {
         </div>
       )}
 
+      {/* Success / error modal */}
       <Modal
         open={modal.open}
         onClose={() => setModal({ ...modal, open: false })}
@@ -459,13 +491,34 @@ export default function TechnicianRequests() {
               {modal.message}
             </p>
           </div>
-          <div className="flex justify-end">
-            <Button
-              variant={modal.type === 'success' ? 'primary' : 'outline'}
-              onClick={() => setModal({ ...modal, open: false })}
-            >
-              Got it
-            </Button>
+
+          <div className="flex justify-end gap-2">
+            {modal.type === 'success' ? (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    if (redirectTimerRef.current) {
+                      clearTimeout(redirectTimerRef.current)
+                      redirectTimerRef.current = null
+                    }
+                    setModal({ ...modal, open: false })
+                  }}
+                >
+                  Stay here
+                </Button>
+                <Button onClick={goToJobs}>
+                  Go to My Jobs <ArrowRight size={14} />
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="outline"
+                onClick={() => setModal({ ...modal, open: false })}
+              >
+                Got it
+              </Button>
+            )}
           </div>
         </div>
       </Modal>
