@@ -12,8 +12,6 @@ export default function Topbar() {
 
   const prevUnreadCount = useRef(0)
   const audioRef = useRef<HTMLAudioElement | null>(null)
-
-  // Ref to the "bell + dropdown" wrapper — used for click-outside detection
   const bellWrapRef = useRef<HTMLDivElement | null>(null)
 
   // 1. Initialize notification sound
@@ -58,7 +56,7 @@ export default function Topbar() {
     return () => clearInterval(interval)
   }, [user?.userId, user?.role])
 
-  // ★ 3. Close the dropdown when clicking anywhere outside the bell wrapper
+  // 3. Close the dropdown when clicking anywhere outside the bell wrapper
   useEffect(() => {
     if (!open) return
 
@@ -71,7 +69,6 @@ export default function Topbar() {
       }
     }
 
-    // Use mousedown for desktop + touchstart for mobile
     document.addEventListener('mousedown', onPointerDown)
     document.addEventListener('touchstart', onPointerDown)
 
@@ -81,7 +78,7 @@ export default function Topbar() {
     }
   }, [open])
 
-  // ★ 4. Close on Escape
+  // 4. Close on Escape
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
@@ -106,7 +103,9 @@ export default function Topbar() {
   }
 
   return (
-    <header className="h-16 bg-white/80 backdrop-blur-xl border-b border-slate-200 flex items-center justify-between px-6 sticky top-0 z-30">
+    // ★ hidden on mobile — the Sidebar's mobile top bar takes over
+    // ★ sticky top-0 on md+ so it stays when scrolling
+    <header className="hidden md:flex sticky top-0 z-30 h-16 bg-white/80 backdrop-blur-xl border-b border-slate-200 items-center justify-between gap-4 px-4 lg:px-6">
       <div className="flex items-center gap-3 flex-1 max-w-md">
         <div className="relative w-full">
           <Search
@@ -121,7 +120,6 @@ export default function Topbar() {
       </div>
 
       <div className="flex items-center gap-3 relative">
-        {/* ★ Wrap the bell + panel in a ref'd container for click-outside detection */}
         <div ref={bellWrapRef} className="relative">
           <button
             type="button"
