@@ -1,0 +1,12 @@
+
+User-agent: *
+Allow: /
+
+Disallow: /admin/
+Disallow: /mechanic/
+Disallow: /dashboard/
+Disallow: /profile/
+Disallow: /settings/
+Disallow: /payments/
+
+Sitemap: https://www.garagenea.com/sitemap.xml
