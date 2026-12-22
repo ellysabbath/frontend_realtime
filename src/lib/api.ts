@@ -1,5 +1,5 @@
 // src/lib/api.ts
-const BASE = import.meta.env.VITE_API_BASE || 'http://192.168.0.132:5000/api'
+const BASE = import.meta.env.VITE_API_BASE || 'https://server1.garagenea.com/realtime/api'
 const TOKEN_KEY = 'tapp_token'
 
 
